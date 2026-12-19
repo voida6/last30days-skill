@@ -165,6 +165,7 @@ class TestYtDlpSubLangs(unittest.TestCase):
         cmd = run_mock.call_args_list[0].args[0]
         self.assertIn("--write-subs", cmd)
         self.assertIn("--write-auto-subs", cmd)
+        self.assertEqual(cmd[cmd.index("--sub-format") + 1], "vtt/json3")
 
     def test_ssh_transcript_cmd_requests_uploaded_subs_and_orig_first(self):
         from lib.subproc import SubprocResult
@@ -2451,3 +2452,23 @@ class TestYouTubeBlockDetection(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_json3_speech_and_vtt_preference(tmp_path):
+    track = tmp_path / "abc123.en.json3"
+    track.write_text(json.dumps({"events": [
+        {}, {"segs": [{"utf8": "Hi"}, {"utf8": " there!"}]},
+        {"segs": [{"utf8": "\n"}]}, {"segs": [{"utf8": "Again"}]},
+    ]}))
+    with mock.patch.object(youtube_yt, "_ytdlp_sub_langs", return_value="en,fr"):
+        (tmp_path / "abc123.fr.vtt").write_text("Bonjour")
+        assert youtube_yt._clean_vtt(youtube_yt._read_vtt("abc123", str(tmp_path))) == "Hi there! Again"
+        _write_transcript_fixture(tmp_path)
+        assert "Offline transcript" in youtube_yt._read_vtt("abc123", str(tmp_path))
+
+
+def test_json3_invalid_or_unrelated_tracks(tmp_path):
+    (tmp_path / "abc1234.en.json3").write_text('{"events":[{"segs":[{"utf8":"Other"}]}]}')
+    for invalid in ("{", "null", '{"events":[null,{"segs":[{"utf8":3}]}]}'):
+        (tmp_path / "abc123.en.json3").write_text(invalid)
+        assert youtube_yt._read_vtt("abc123", str(tmp_path)) is None

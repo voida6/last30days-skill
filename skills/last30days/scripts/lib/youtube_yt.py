@@ -1430,16 +1430,18 @@ def _transcript_fast_attempts() -> int:
         return 1
     return value if value > 0 else 1
 
-def _pick_ytdlp_vtt(video_id: str, temp_dir: str, priority: List[str]) -> Optional[Path]:
-    """Return the best on-disk VTT match for video_id, preferring priority order."""
+def _ytdlp_tracks(video_id: str, temp_dir: str, priority: List[str]) -> List[Path]:
+    """Rank local tracks by language and source, preferring VTT for ties."""
     if not _is_valid_video_id(video_id):
-        return None
+        return []
     base_dir = Path(temp_dir).resolve()
     escaped = glob.escape(video_id)
-    raw_matches = list(base_dir.glob(f"{escaped}.*.vtt"))
-    exact_vtt = base_dir / f"{video_id}.vtt"
-    if exact_vtt.exists():
-        raw_matches.append(exact_vtt)
+    raw_matches = []
+    for extension in ("vtt", "json3"):
+        raw_matches.extend(base_dir.glob(f"{escaped}.*.{extension}"))
+        exact = base_dir / f"{video_id}.{extension}"
+        if exact.exists():
+            raw_matches.append(exact)
     matches: List[Path] = []
     seen_paths: Set[Path] = set()
     for candidate in raw_matches:
@@ -1455,12 +1457,12 @@ def _pick_ytdlp_vtt(video_id: str, temp_dir: str, priority: List[str]) -> Option
             seen_paths.add(resolved)
             matches.append(resolved)
     if not matches:
-        return None
+        return []
     priority_index: Dict[str, int] = {}
     for code in priority:
         priority_index.setdefault(code.removesuffix("-orig"), len(priority_index))
 
-    def rank(p: Path) -> Tuple[int, int]:
+    def rank(p: Path) -> Tuple[int, bool, bool]:
         stem = p.stem
         suffix = stem[len(video_id) + 1:] if stem.startswith(video_id + ".") else ""
         code = suffix.split("-")[0].split(".")[0]
@@ -1468,9 +1470,13 @@ def _pick_ytdlp_vtt(video_id: str, temp_dir: str, priority: List[str]) -> Option
         # uploaded subtitle when one exists, and otherwise the same speech
         # recognition as -orig. The -orig file is the fallback for when the
         # plain track 429s (#1314).
-        return (priority_index.get(code, len(priority_index)), 1 if suffix.endswith("-orig") else 0)
+        return (priority_index.get(code, len(priority_index)), suffix.endswith("-orig"), p.suffix != ".vtt")
 
-    return sorted(matches, key=rank)[0]
+    return sorted(matches, key=rank)
+
+
+def _pick_ytdlp_vtt(video_id: str, temp_dir: str, priority: List[str]) -> Optional[Path]:
+    return next((p for p in _ytdlp_tracks(video_id, temp_dir, priority) if p.suffix == ".vtt"), None)
 
 
 def _transcript_backoff(video_id: str, attempt: int) -> float:
@@ -1495,16 +1501,42 @@ def _wait_for_transcript_retry(video_id: str, attempt: int) -> bool:
     return True
 
 
-def _read_vtt(video_id: str, temp_dir: str) -> Optional[str]:
-    """Return the VTT text yt-dlp wrote for ``video_id``, or None if absent."""
-    vtt_path = _pick_ytdlp_vtt(video_id, temp_dir, _ytdlp_sub_langs().split(","))
-    if vtt_path is None:
-        return None
-
+def _json3_text(data: str) -> str:
+    """Join word fragments within a cue, skipping window metadata and line breaks."""
     try:
-        return vtt_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
+        payload = json.loads(data)
+    except ValueError:
+        return ""
+    events = payload.get("events") if isinstance(payload, dict) else None
+    if not isinstance(events, list):
+        return ""
+    lines = []
+    for event in events:
+        segments = event.get("segs") if isinstance(event, dict) else None
+        if not isinstance(segments, list):
+            continue
+        line = "".join(
+            seg["utf8"] for seg in segments
+            if isinstance(seg, dict) and isinstance(seg.get("utf8"), str)
+        ).strip()
+        if line:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def _read_vtt(video_id: str, temp_dir: str) -> Optional[str]:
+    """Prefer WebVTT, falling back to plain speech from a local JSON3 track."""
+    priority = _ytdlp_sub_langs().split(",")
+    for path in _ytdlp_tracks(video_id, temp_dir, priority):
+        try:
+            data = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if path.suffix == ".json3":
+            data = _json3_text(data)
+        if data.strip():
+            return data
+    return None
 
 
 def _fetch_transcript_ytdlp(
@@ -1532,7 +1564,7 @@ def _fetch_transcript_ytdlp(
             "yt-dlp first" from reintroducing the multi-minute hang.
 
     Returns:
-        Raw VTT text, or None if no captions are available or the fetch failed.
+        Raw VTT or decoded JSON3 speech, or None if no captions are available or the fetch failed.
         On a hard (non-no-caption) failure, sets ``status["ytdlp_error"]``.
     """
     if not _is_valid_video_id(video_id):
@@ -1549,7 +1581,7 @@ def _fetch_transcript_ytdlp(
         "--write-subs",
         "--write-auto-subs",
         "--sub-lang", _ytdlp_request_langs(),
-        "--sub-format", "vtt",
+        "--sub-format", "vtt/json3",
         "--skip-download",
         "--no-warnings",
         _YTDLP_NO_FORMATS_OK,
